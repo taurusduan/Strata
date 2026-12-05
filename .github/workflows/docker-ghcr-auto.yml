@@ -1,0 +1,196 @@
+# 自动构建 Strata 容器镜像并推到 ghcr.io（自方 namespace：ghcr.io/taurusduan/strata）
+# 三种触发，都不用你动手：
+#   1. push：你往 main 推东西 —— GitHub 网页的「Sync fork」本质就是往 main 推一次 commit，所以同步完就自动构建。
+#   2. schedule：每天北京 02:30 兜底跑一次（只在默认分支生效）。
+#   3. workflow_dispatch：Actions -> "Strata ghcr build" -> Run workflow，手动可调参数。
+# 引擎包与签名 feed 取上游最新 release（fetch-engines.py 默认 --repo Niko1221/Strata，逐层校验 Ed25519 签名 / SHA-256 / manifest / 每个文件哈希），
+# Terminal 与打包脚本取被触发的那个分支的源码 —— 推出来的镜像 = 你 fork 的 Terminal + 上游已验证的引擎。
+# 去重：ghcr 上已存在 <version>-<flavor> 的 flavor 直接跳过，所以反复同步不会反复烧 runner 分钟数；要重推就手动跑并把 rebuild 勾上。
+# 为什么不用 tag 触发：GitHub 的 fork 不带上游 tag（实测本 fork tags=0、releases=0），只有 main 会动，写成 tag 触发等于永远不触发。
+
+name: Strata ghcr build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '上游 release tag；留空 = 自动取上游最新 release'
+        required: false
+        default: ''
+        type: string
+      flavors:
+        description: '逗号分隔 flavor（cuda13,cuda12,rocm-gfx120x,rocm-gfx110x,rocm-gfx1151,rocm-igpu,sycl）；留空 = 该 release 有包的全部 flavor'
+        required: false
+        default: ''
+        type: string
+      push:
+        description: '推到 ghcr.io（不勾 = 只构建不发布）'
+        required: false
+        default: true
+        type: boolean
+      latest:
+        description: '同时移动 latest-<flavor>'
+        required: false
+        default: true
+        type: boolean
+      rebuild:
+        description: 'ghcr 上已有的版本也重推（默认跳过）'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '30 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-ghcr
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/taurusduan/strata
+  IMAGE_REPO: taurusduan/strata
+  UPSTREAM: Niko1221/Strata
+  RELEASE_TAG_IN: ${{ inputs.release_tag }}
+  FLAVORS_IN: ${{ inputs.flavors }}
+  PUSH_IN: ${{ inputs.push }}
+  LATEST_IN: ${{ inputs.latest }}
+  REBUILD_IN: ${{ inputs.rebuild }}
+
+jobs:
+  plan:
+    name: 定 release 并列出要构建的 flavor
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+      flavors: ${{ steps.pick.outputs.flavors }}
+    steps:
+      # 不写 ref：检出触发这次 run 的分支（fork 没有 tag，拿 release_tag 当 ref 就是上次那 30 秒失败的根因）
+      - uses: actions/checkout@v4
+      - name: 解析参数，产出本轮真正要构建的 flavor 矩阵
+        id: pick
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG_IN"
+          if [ -z "$tag" ]; then
+            tag=$(curl -fsS -H 'Accept: application/vnd.github+json' \
+              "https://api.github.com/repos/$UPSTREAM/releases/latest" \
+              | python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"])')
+          fi
+          version=${tag#v}
+          echo "release=$tag  version=$version"
+
+          args="--release-tag $tag --list --skip-missing"
+          [ -n "$FLAVORS_IN" ] && args="$args --flavors $FLAVORS_IN"
+          python3 tools/docker/fetch-engines.py $args > all.tsv
+          echo '--- 这个 release 有引擎包的 flavor ---'
+          cut -f1 all.tsv
+
+          awk -F'\t' '$3 != "SKIP" {print $1}' all.tsv > cand.txt
+          if [ ! -s cand.txt ]; then
+            echo '这个 release 没有任何请求的 flavor 带引擎包'
+            echo 'flavors=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          todo=''
+          if [ "$REBUILD_IN" != "true" ]; then
+            ptoken=$(curl -fsS --retry 3 --max-time 25 \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:$IMAGE_REPO:pull" 2>/dev/null \
+              | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))' || echo '')
+            if [ -z "$ptoken" ]; then
+              echo '警告：拿不到 ghcr 匿名 pull token，本轮不去重，全部照建'
+              todo=$(tr '\n' ',' < cand.txt | sed 's/,$//')
+            else
+              while read -r f; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ptoken" \
+                  "https://ghcr.io/v2/$IMAGE_REPO/manifests/$version-$f" || echo 000)
+                if [ "$code" = "200" ]; then
+                  echo "$f: ghcr 上已有 $version-$f，跳过"
+                else
+                  todo="$todo${todo:+,}$f"
+                fi
+              done < cand.txt
+            fi
+          else
+            echo 'rebuild=true：全部重推'
+            todo=$(tr '\n' ',' < cand.txt | sed 's/,$//')
+          fi
+
+          if [ -z "$todo" ]; then
+            echo '没有需要新建的 flavor，该版本全部已在 ghcr'
+            echo "flavors=[]" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          flavors=$(printf '%s' "$todo" | awk -F',' 'NF {printf "%s\"%s\"", (n++ ? "," : ""), $1}')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "flavors=[$flavors]" >> "$GITHUB_OUTPUT"
+          echo "本轮构建：$todo"
+
+  image:
+    name: 构建并推送 ${{ matrix.flavor }}
+    needs: plan
+    if: ${{ needs.plan.outputs.flavors != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        flavor: ${{ fromJSON(needs.plan.outputs.flavors) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 清出磁盘（runner 约 14 GB，一个引擎包加它的镜像约 10 GB）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af >/dev/null 2>&1 || true
+          df -h /
+      - name: 登录 ghcr.io
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          case "$PUSH_IN" in
+            ''|true) ;;
+            *) echo 'push 关着，不登录也不推送'; exit 0 ;;
+          esac
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+      - name: 取包、逐层校验、构建并按需推送
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          set -euo pipefail
+          case "$PUSH_IN" in
+            ''|true) push_flag='--push' ;;
+            *) push_flag='' ;;
+          esac
+          case "$LATEST_IN" in
+            ''|true) latest_flag='' ;;
+            *) latest_flag='--no-latest' ;;
+          esac
+          tools/docker/publish.sh --release-tag "$TAG" --flavors "$FLAVOR" --image "$IMAGE" $push_flag $latest_flag
+      - name: 写入 Summary
+        if: ${{ always() }}
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FLAVOR: ${{ matrix.flavor }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### $FLAVOR"
+            echo "- release \`$TAG\`（事件 $EVENT）"
+            echo "- 镜像 \`$IMAGE:$VERSION-$FLAVOR\`，push 为 ${PUSH_IN:-true}，latest 为 ${LATEST_IN:-true}"
+          } >> "$GITHUB_STEP_SUMMARY"
