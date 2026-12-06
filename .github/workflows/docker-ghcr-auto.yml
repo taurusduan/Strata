@@ -126,7 +126,7 @@ jobs:
             echo "flavors=[]" >> "$GITHUB_OUTPUT"
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
+          flavors=$(printf '%s' "$todo" | awk -F',' '{for(i=1;i<=NF;i++) printf "%s\"%s\"", (i>1?",":""), $i}')
           flavors=$(printf '%s' "$todo" | awk -F',' 'NF {printf "%s\"%s\"", (n++ ? "," : ""), $1}')
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
